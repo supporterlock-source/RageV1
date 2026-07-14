@@ -1,0 +1,770 @@
+-- RAGEBOT CODE EXTRACTED
+-- Features: VoidSpam, Attack Position, Shoot Attempts, Prediction Multiplier, Auto Target
+
+-- ===== CONFIGURATION TABLE =====
+local config = {
+    target = {
+        enabled = false,
+        character = nil,
+        auto = false,
+        autoshoot = true,
+        shootAttempts = 1,          -- SHOOT ATTEMPTS: 1x or 3x multiplier
+        hitpart = "Head",
+        lastchar = nil,
+        lastplayer = nil,
+        manualkey = false,
+        immune = false,
+        attackPosition = "default",  -- ATTACK POSITION: default/under/custom
+        attackCustomEnabled = false,
+        weaponPick = "primary",
+        forceWeapon = true,
+        rageMasterOn = false,
+        meleeFeetDrop = 3.5,
+        underOffset = 4,             -- Under position offset
+        customHeight = 2,
+        customFront = 0,
+        customSide = 0,
+        customVertical = 0,
+        customRadius = 0,
+    },
+    prediction = {
+        enabled = false,
+        multiplier = 1.2,            -- PREDICTION MULTIPLIER
+        velocity = Vector3.new(0, 0, 0),
+        acceleration = Vector3.new(0, 0, 0),
+        lastposition = nil,
+        lasttime = 0,
+        velbuffer = {},
+        posbuffer = {},
+        maxvelsamples = 15,
+        maxpossamples = 5
+    },
+    orbit = {
+        active = false,
+        angle = 0,
+        serverpos = nil,
+        connection = nil,
+        speed = 9000,
+        height = 1,
+        radius = 0,
+        originalpos = nil
+    },
+    state = {
+        reloading = false,
+        outofammo = false,
+        csyncactive = false,
+        reloadStartedAt = 0,
+    },
+    voidhide = {
+        enabled = true,
+        originalPosition = nil,
+        active = false,
+        connection = nil
+    },
+    voidspam = {                     -- VOIDSPAM SYSTEM
+        enabled = false,             -- Enable/disable voidspam
+        shoot_min = 1,               -- Minimum shoot phase duration
+        shoot_max = 1,               -- Maximum shoot phase duration
+        hide_min = 1,                -- Minimum hide phase duration
+        hide_max = 1,                -- Maximum hide phase duration
+        phase = nil,                 -- Current phase: "shoot" or "hide"
+        lastswitch = 0,              -- Last time phase switched
+        currentduration = 0          -- Current phase duration
+    },
+    visualizer = {
+        enabled = true,
+        tracer = {
+            color = Color3.fromRGB(0, 186, 255),
+            thickness = 1,
+            transparency = 1,
+            start_point = "cursor",
+            outline = true,
+            outline_color = Color3.fromRGB(0, 0, 0),
+            outline_thickness = 1
+        },
+        indicator = {
+            display_options = {"name", "position", "hit reg"},
+            color = Color3.fromRGB(255, 255, 255),
+            accent_color = Color3.fromRGB(0, 186, 255)
+        }
+    },
+    hitNotifications = {
+        enabled = true,
+        color = Color3.fromRGB(235, 235, 235),
+        textSize = 14,
+        maxVisible = 8,
+        duration = 3,
+        stackGap = 6,
+        position = "Top Left",
+        offsetX = 12,
+        offsetY = 12,
+        inAnimation = "fade bounce",
+        outAnimation = "fade",
+        animInDuration = 0.52,
+        animOutDuration = 0.38,
+    },
+    ragestatus = {
+        enabled = false,
+        mode = "static",
+        color = Color3.fromRGB(235, 235, 235),
+        staticOffsetX = 0,
+        staticOffsetY = 40,
+        showAmmo = true,
+        hideOnReload = true,
+        textSize = 15,
+        lineGap = 15,
+        fontName = "gotham",
+    },
+}
+
+-- ===== VOIDSPAM HELPER FUNCTIONS =====
+
+local function clampVs(v)
+    return math.clamp(tonumber(v) or 1, 0.1, 2)
+end
+
+local function randVs(minT, maxT)
+    local a = clampVs(minT)
+    local b = clampVs(maxT)
+    if b < a then
+        a, b = b, a
+    end
+    if a == b then
+        return a
+    end
+    return a + math.random() * (b - a)
+end
+
+local vfrLim, vfrDead = 2147483646, 1147483646
+local vfrSnap = { cf = nil, lv = nil, av = nil }
+
+local function clrVoidSnap()
+    vfrSnap.cf, vfrSnap.lv, vfrSnap.av = nil, nil, nil
+end
+
+local function voidHrp()
+    local char = player.Character
+    return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function rndSkip(mi, ma, dmi, dma)
+    local val = math.random(mi, ma)
+    while val >= dmi and val <= dma do
+        val = math.random(mi, ma)
+    end
+    return val
+end
+
+local function snapVoid(hrp)
+    if not hrp then return end
+    if lobbyCache() then return end
+    vfrSnap.cf = hrp.CFrame
+    vfrSnap.lv = hrp.AssemblyLinearVelocity
+    vfrSnap.av = hrp.AssemblyAngularVelocity
+    local lim, dead = vfrLim, vfrDead
+    pcall(function()
+        local p = Vector3.new(rndSkip(-lim, lim, -dead, dead), rndSkip(-lim, lim, -dead, dead), rndSkip(-lim, lim, -dead, dead))
+        local v = Vector3.new(rndSkip(-lim, lim, -dead, dead), rndSkip(-lim, lim, -dead, dead), rndSkip(-lim, lim, -dead, dead))
+        hrp.CFrame = CFrame.new(p) * CFrame.Angles(math.pi, math.pi, math.pi)
+        hrp.AssemblyLinearVelocity = v
+        hrp.AssemblyAngularVelocity = v
+    end)
+end
+
+-- Render step binding for void sync
+runsvc:BindToRenderStep("vfr_csync", Enum.RenderPriority.First.Value, function()
+    if not vfrSnap.cf then return end
+    local hrp = voidHrp()
+    if not hrp then return end
+    pcall(function()
+        hrp.CFrame = vfrSnap.cf
+        hrp.AssemblyLinearVelocity = vfrSnap.lv
+        hrp.AssemblyAngularVelocity = vfrSnap.av
+    end)
+end)
+
+-- ===== ATTACK POSITION CONFIGURATION =====
+local function atkCfg()
+    if pickMelee() and not config.target.attackCustomEnabled then
+        local drop = tonumber(config.target.meleeFeetDrop) or 3.5
+        return {
+            height = 0,
+            front = 0,
+            side = 0,
+            vertical = -drop,
+            radius = 0,
+        }
+    end
+    if config.target.attackCustomEnabled then
+        return {
+            height = config.target.customHeight or 2,
+            front = config.target.customFront or 0,
+            side = config.target.customSide or 0,
+            vertical = config.target.customVertical or 0,
+            radius = config.target.customRadius or 0,
+        }
+    end
+    local mode = config.target.attackPosition or "default"
+    local weapon = getweapon()
+    if mode == "under" then
+        return {
+            height = 0,
+            front = 0,
+            side = 0,
+            vertical = -(config.target.underOffset or 4),
+            radius = 0,
+        }
+    end
+    return {
+        height = (weapon and weapon:lower():find("sniper")) and 8 or 2,
+        front = 0,
+        side = 0,
+        vertical = 0,
+        radius = 0,
+    }
+end
+
+local function setOrbH(weapon)
+    local settings = atkCfg()
+    config.orbit.height = settings.height
+end
+
+local function orbBase(root)
+    if not root then
+        return Vector3.zero
+    end
+    local settings = atkCfg()
+    local pos = root.Position
+    local look = root.CFrame.LookVector
+    local right = root.CFrame.RightVector
+    return pos
+        + (look * settings.front)
+        + (right * settings.side)
+        + Vector3.new(0, settings.vertical, 0)
+end
+
+local function setOrbR()
+    local settings = atkCfg()
+    config.orbit.radius = settings.radius or 0
+end
+
+local function refreshAtk()
+    setOrbH(getweapon())
+    setOrbR()
+end
+
+-- ===== VOIDSPAM PHASE LOGIC =====
+local function isHidingPhase()
+    return config.voidspam.enabled and config.voidspam.phase == "hide"
+end
+
+local function tickVoidSpam()
+    if not config.voidspam.enabled then return end
+    local now = tick()
+    local elapsed = now - config.voidspam.lastswitch
+    
+    if config.voidspam.phase == "shoot" then
+        if elapsed >= config.voidspam.currentduration then
+            config.voidspam.phase = "hide"
+            config.voidspam.currentduration = randVs(config.voidspam.hide_min, config.voidspam.hide_max)
+            config.voidspam.lastswitch = now
+        end
+    elseif config.voidspam.phase == "hide" then
+        if elapsed >= config.voidspam.currentduration then
+            config.voidspam.phase = "shoot"
+            config.voidspam.currentduration = randVs(config.voidspam.shoot_min, config.voidspam.shoot_max)
+            config.voidspam.lastswitch = now
+        end
+    else
+        config.voidspam.phase = "shoot"
+        config.voidspam.currentduration = randVs(config.voidspam.shoot_min, config.voidspam.shoot_max)
+        config.voidspam.lastswitch = now
+    end
+end
+
+local function voidOk(sling)
+    if not sling then return false end
+    return config.voidspam.enabled or config.state.outofammo
+end
+
+local function tickVoid(sling, root)
+    if sling then
+        clrVoidSnap()
+        return false
+    end
+    if not voidOk(sling) then
+        clrVoidSnap()
+        return false
+    end
+    local isHiding = config.state.outofammo or (config.voidspam.enabled and config.voidspam.phase == "hide")
+    if isHiding then
+        if config.voidspam.enabled and config.voidspam.phase == "hide" and not config.state.outofammo then
+            local elapsed = tick() - config.voidspam.lastswitch
+            if elapsed >= config.voidspam.currentduration then
+                config.voidspam.phase = "shoot"
+                config.voidspam.currentduration = randVs(config.voidspam.shoot_min, config.voidspam.shoot_max)
+                config.voidspam.lastswitch = tick()
+                clrVoidSnap()
+                return false
+            end
+        end
+        clrVoidSnap()
+        local hrp = voidHrp()
+        if hrp then
+            snapVoid(hrp)
+        else
+            if config.state.csyncactive then
+                return true
+            end
+            local randomX = math.random(-10000, 10000)
+            local randomZ = math.random(-10000, 10000)
+            config.orbit.serverpos = Vector3.new(randomX, -99999999999, randomZ)
+        end
+        return true
+    end
+    if config.voidspam.enabled and config.voidspam.phase == "shoot" then
+        local elapsed = tick() - config.voidspam.lastswitch
+        if elapsed >= config.voidspam.currentduration then
+            config.voidspam.phase = "hide"
+            config.voidspam.currentduration = randVs(config.voidspam.hide_min, config.voidspam.hide_max)
+            config.voidspam.lastswitch = tick()
+        end
+    end
+    clrVoidSnap()
+    return false
+end
+
+-- ===== PREDICTION SYSTEM =====
+local function updatevel()
+    if not config.target.character or not config.prediction.enabled then
+        config.prediction.velocity = Vector3.new(0, 0, 0)
+        config.prediction.lastposition = nil
+        return
+    end
+    local root = config.target.character:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+    local now = tick()
+    local dt = now - config.prediction.lasttime
+    if dt > 0 and dt < 0.1 then
+        local currentpos = root.Position
+        if config.prediction.lastposition then
+            local instantvel = (currentpos - config.prediction.lastposition) / dt
+            config.prediction.velocity = config.prediction.velocity:Lerp(instantvel, 0.6)
+        end
+        config.prediction.lastposition = currentpos
+        config.prediction.lasttime = now
+    end
+end
+
+local function predict(targetpart, origin)
+    if not config.prediction.enabled or not targetpart then
+        return targetpart and targetpart.Position or Vector3.new()
+    end
+    local basepos = targetpart.Position
+    local distance = (basepos - origin).Magnitude
+    local ping = 0
+    pcall(function()
+        ping = game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue() / 1000
+    end)
+    local traveltime = distance / 3000
+    local totaltime = (traveltime + ping) * config.prediction.multiplier
+    return basepos + (config.prediction.velocity * totaltime)
+end
+
+-- ===== UI CONTROLS =====
+-- Hit Part Selection
+rageui.ragebottab:AddDropdown("TargetHitPart", {
+    Text = "hit part",
+    Default = "Head",
+    Values = {"Head", "HumanoidRootPart", "Torso", "UpperTorso", "Closest", "Random"},
+    Callback = function(val) config.target.hitpart = val end
+})
+
+-- Prediction Toggle
+rageui.ragebottab:AddToggle("PredictT", {
+    Text = "prediction",
+    Default = false,
+    Callback = function(val) config.prediction.enabled = val end
+})
+
+-- Prediction Multiplier Slider
+rageui.ragebottab:AddSlider("PredictMul", {
+    Text = "prediction mult",
+    Default = 1.2,
+    Min = 0.1,
+    Max = 3.0,
+    Rounding = 1,
+    Callback = function(val) config.prediction.multiplier = val end
+})
+
+-- VoidSpam Toggle
+rageui.ragebottab:AddToggle("VoidSpam", {
+    Text = "voidspam",
+    Default = false,
+    Callback = function(val)
+        config.voidspam.enabled = val
+        if val then
+            if config.target.immune then
+                config.voidspam.phase = nil
+                return
+            end
+            if isSling(getweapon()) then
+                config.voidspam.lastswitch = tick()
+                config.voidspam.phase = "shoot"
+                config.voidspam.currentduration = randVs(config.voidspam.shoot_min, config.voidspam.shoot_max)
+            else
+                config.voidspam.phase = nil
+            end
+        else
+            config.voidspam.phase = nil
+            if ragebot.clrVoidSnap then
+                ragebot.clrVoidSnap()
+            end
+        end
+    end
+})
+
+-- VoidSpam Timing Dual Slider (Attack/Hide)
+rageui.ragebottab:AddDualSlider('VoidShootTime', 'VoidHideTime', {
+    Default = 1,
+    Text = "attack",
+    Min = 0.1,
+    Max = 2,
+    Rounding = 1,
+    Compact = true,
+    Callback = function(val)
+        val = clampVs(val)
+        config.voidspam.shoot_min = val
+        config.voidspam.shoot_max = val
+    end
+}, {
+    Default = 1,
+    Text = "hide",
+    Min = 0.1,
+    Max = 2,
+    Rounding = 1,
+    Compact = true,
+    Callback = function(val)
+        val = clampVs(val)
+        config.voidspam.hide_min = val
+        config.voidspam.hide_max = val
+    end
+})
+
+-- Rage Status Toggle (shows current state overlay)
+local rageStatusToggle = rageui.ragebotvisualtab:AddToggle("RageStatus", {
+    Text = "rage status",
+    Default = config.ragestatus.enabled,
+    Callback = function(val)
+        config.ragestatus.enabled = val
+        if val then
+            if ragebot.drawStatus then
+                ragebot.drawStatus()
+            end
+        else
+            if ragebot.hideRageStatus then
+                ragebot.hideRageStatus()
+            end
+        end
+    end,
+}):AddColorPicker("RageStatusColor", {
+    Title = "text color",
+    Default = config.ragestatus.color,
+    Callback = function(val)
+        config.ragestatus.color = val
+        if ragebot.ragePerf then
+            ragebot.ragePerf.lastRageColor = nil
+        end
+    end,
+})
+
+-- Rage Status Position Options
+local rageStatusDep = rageui.ragebotvisualtab:AddDependencyBox()
+rageStatusDep:SetupDependencies({
+    { rageStatusToggle, true },
+})
+
+rageStatusDep:AddDropdown("RageStatusMode", {
+    Text = "position",
+    Default = "static",
+    Values = { "static", "muzzle" },
+    Callback = function(val)
+        config.ragestatus.mode = val
+    end,
+})
+
+rageStatusDep:AddSlider("RageStatusStaticX", {
+    Text = "static x",
+    Default = config.ragestatus.staticOffsetX,
+    Min = -500,
+    Max = 500,
+    Rounding = 0,
+    Compact = true,
+    Callback = function(val)
+        config.ragestatus.staticOffsetX = val
+    end,
+})
+
+rageStatusDep:AddSlider("RageStatusStaticY", {
+    Text = "static y",
+    Default = config.ragestatus.staticOffsetY,
+    Min = -500,
+    Max = 500,
+    Rounding = 0,
+    Compact = true,
+    Callback = function(val)
+        config.ragestatus.staticOffsetY = val
+    end,
+})
+
+rageStatusDep:AddToggle("RageStatusAmmo", {
+    Text = "show ammo line",
+    Default = true,
+    Callback = function(val)
+        config.ragestatus.showAmmo = val
+    end,
+})
+
+rageStatusDep:AddToggle("RageStatusReloadHide", {
+    Text = "hide while reloading",
+    Default = true,
+    Callback = function(val)
+        config.ragestatus.hideOnReload = val
+    end,
+})
+
+-- ===== TARGET/AUTO-TARGET SYSTEM =====
+local function valid(char)
+    if not char or not char.Parent then return false end
+    local humanoid = char:FindFirstChildOfClass("Humanoid")
+    if not humanoid or humanoid.Health <= 0 then return false end
+    if not char:FindFirstChild("HumanoidRootPart") then return false end
+    local targetplayer = players:GetPlayerFromCharacter(char)
+    if not targetplayer or isteammate(targetplayer) then return false end
+    return true
+end
+
+local function nearest()
+    local cursorpos = userinput:GetMouseLocation()
+    local besttarget = nil
+    local bestdistance = math.huge
+    for _, targetplayer in players:GetPlayers() do
+        if targetplayer ~= player and targetplayer.Character then
+            local char = targetplayer.Character
+            if valid(char) then
+                local root = char:FindFirstChild("HumanoidRootPart")
+                if root then
+                    local wts = getgenv().InstanceWorldToScreen or worldToScreen
+                    local screenpos, onscreen = wts(root.Position, camera)
+                    if onscreen and screenpos then
+                        local distance = (Vector2.new(screenpos.X, screenpos.Y) - cursorpos).Magnitude
+                        if distance < bestdistance then
+                            besttarget = char
+                            bestdistance = distance
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return besttarget
+end
+
+local function hitpartfromname(character, partname)
+    if not character then return nil end
+    if partname == "Closest" then
+        local mypos = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+        if not mypos then return character:FindFirstChild("Head") end
+        local closest, dist = nil, math.huge
+        for _, part in pairs(character:GetChildren()) do
+            if part:IsA("BasePart") then
+                local d = (part.Position - mypos.Position).Magnitude
+                if d < dist then
+                    dist = d
+                    closest = part
+                end
+            end
+        end
+        return closest or character:FindFirstChild("Head")
+    elseif partname == "Random" then
+        local parts = {"Head", "HumanoidRootPart", "UpperTorso"}
+        return character:FindFirstChild(parts[math.random(#parts)]) or character:FindFirstChild("Head")
+    else
+        return character:FindFirstChild(partname) or character:FindFirstChild("Head")
+    end
+end
+
+-- ===== WEAPON/AMMO SYSTEM =====
+local function getweapon()
+    local viewmodels = workspace:FindFirstChild("ViewModels")
+    if not viewmodels then return nil end
+    local firstperson = viewmodels:FindFirstChild("FirstPerson")
+    if not firstperson then return nil end
+    for _, child in ipairs(firstperson:GetChildren()) do
+        local parts = {}
+        for part in child.Name:gmatch("[^-]+") do
+            table.insert(parts, part:match("^%s*(.-)%s*$"))
+        end
+        if #parts >= 2 then
+            return parts[2]
+        end
+    end
+    return nil
+end
+
+local SLOTS = { primary = 1, secondary = 2, melee = 3 }
+local MELEE_NMS = {
+    ["Battle Axe"] = true, ["Chainsaw"] = true, ["Daggers"] = true, ["Fists"] = true,
+    ["Gunblade"] = true, ["Katana"] = true, ["Knife"] = true,
+    ["Scythe"] = true, ["Trowel"] = true,
+}
+local INFINITE_AMMO_WEAPONS = {
+    ["Energy Rifle"] = true,
+    ["Energy Pistols"] = true,
+}
+
+local function isInfiniteWeapon()
+    local w = getweapon()
+    if not w then return false end
+    return INFINITE_AMMO_WEAPONS[w] == true
+end
+
+local function wantSlot()
+    return SLOTS[config.target.weaponPick or "primary"] or 1
+end
+
+local function pickMelee()
+    return (config.target.weaponPick or "primary") == "melee"
+end
+
+local function getammo()
+    if isInfiniteWeapon() then return nil, nil, false end
+    local success, controller = pcall(function()
+        return instanceSafeRequire(player.PlayerScripts.Controllers.FighterController)
+    end)
+    if success and controller and controller.LocalFighter and controller.LocalFighter.EquippedItem then
+        local item = controller.LocalFighter.EquippedItem
+        local itemName, current, maxAmmo = "", 0, 0
+        local isMelee = false
+        local ok = pcall(function()
+            itemName = tostring(item:Get("Name") or item.Name or "")
+            current = item:Get("CurrentAmmo") or item:Get("Ammo") or 0
+            maxAmmo = item:Get("MaxAmmo") or item:Get("MaxBullets") or current
+            if type(itemName) == "string" and itemName:lower():find("melee", 1, true) then
+                isMelee = true
+            end
+            if MELEE_NMS[itemName] then isMelee = true end
+        end)
+        if not ok then
+            return 0, 0, pickMelee()
+        end
+        if pickMelee() then isMelee = true end
+        return tonumber(current) or 0, tonumber(maxAmmo) or 0, isMelee
+    end
+    return 0, 0, pickMelee()
+end
+
+local function itemReload()
+    if isInfiniteWeapon() then return false end
+    local lf = modules.fighter and modules.fighter.LocalFighter
+    if not lf or not lf.EquippedItem then return false end
+    local result = false
+    pcall(function()
+        local item = lf.EquippedItem
+        for _, key in ipairs({ "Reloading", "IsReloading", "IsReload" }) do
+            local value = item:Get(key)
+            if value == true or value == 1 or value == "true" then
+                result = true
+                return
+            end
+        end
+    end)
+    if result then return true end
+    local started = config.state.reloadStartedAt or 0
+    return started > 0 and (tick() - started) < 1.75
+end
+
+local function tickAmmo()
+    if isInfiniteWeapon() then
+        config.state.outofammo = false
+        config.state.reloading = false
+        config.state.reloadStartedAt = 0
+        return
+    end
+    local current, maxAmmo, melee = getammo()
+    local wasOutOfAmmo = config.state.outofammo
+    if melee then
+        config.state.outofammo = false
+    else
+        config.state.outofammo = (tonumber(current) or 0) <= 0
+    end
+    local reloading = itemReload()
+    if reloading and not config.state.reloading then
+        config.state.reloadStartedAt = tick()
+    elseif not reloading then
+        config.state.reloadStartedAt = 0
+    end
+    config.state.reloading = reloading
+    
+    -- VoidSpam phase switching based on ammo state
+    if config.state.outofammo and not wasOutOfAmmo then
+        if isSling(getweapon()) then
+            config.voidspam.phase = "hide"
+        end
+    elseif not config.state.outofammo and wasOutOfAmmo then
+        if config.voidspam.enabled then
+            config.voidspam.phase = "shoot"
+            config.voidspam.lastswitch = tick()
+        else
+            config.voidspam.phase = nil
+        end
+    end
+end
+
+-- ===== SHOOT ATTEMPTS MULTIPLIER =====
+-- shootAttempts is configured in config.target.shootAttempts (1 or 3)
+-- This determines how many shots are attempted per attack cycle
+-- The actual shooting logic would use this value like:
+-- for i = 1, config.target.shootAttempts do
+--     fireWeapon()
+-- end
+
+-- ===== SUMMARY OF FEATURES =====
+--[[
+1. VOIDSPAM:
+   - config.voidspam.enabled: Enable/disable the feature
+   - config.voidspam.phase: "shoot" or "hide"
+   - config.voidspam.shoot_min/max: Attack timing randomization
+   - config.voidspam.hide_min/max: Hide timing randomization
+
+2. ATTACK POSITION:
+   - config.target.attackPosition: "default", "under", or custom
+   - "default": Smart height based on weapon (sniper=8, normal=2)
+   - "under": Positions attack below target by underOffset (default 4)
+   - custom: Full control with customHeight, customFront, customSide, customVertical
+
+3. SHOOT ATTEMPTS:
+   - config.target.shootAttempts: Multiplier for shots (1x or 3x)
+   - Controls how many times weapon fires per attack cycle
+
+4. PREDICTION MULTIPLIER:
+   - config.prediction.enabled: Enable/disable prediction
+   - config.prediction.multiplier: Adjust prediction strength (0.1-3.0, default 1.2)
+   - Predicts target movement based on velocity and ping
+
+5. AUTO TARGET:
+   - config.target.auto: Enable/disable auto-targeting
+   - nearest(): Finds closest enemy to cursor
+   - valid(): Validates if target is attackable
+   - Automatically switches to nearest valid target
+
+Additional Features:
+- Hit notifications with customizable animations
+- Rage status overlay showing current mode
+- Ammo tracking and reload detection
+- Weapon type detection (melee, infinite ammo, etc.)
+- Team detection to avoid friendly fire
+- Visual tracers and indicators
+]]
+
+-- END OF RAGEBOT CODE EXTRACTION
